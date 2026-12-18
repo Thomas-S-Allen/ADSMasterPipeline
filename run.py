@@ -363,6 +363,50 @@ def process_all_boost(batch_size):
     logger.info('Completed process_all_boost, sent total of %s records', sent)
 
 
+def extract_resources(app, bibcodes=None, filename=None, batch_size=100):
+    """Submit manually selected records to the Resource Extractor in batches."""
+    if bool(bibcodes) == bool(filename):
+        raise ValueError('Provide exactly one of --bibcodes or --filename')
+    if batch_size is None or batch_size <= 0:
+        raise ValueError('--batch_size must be a positive integer')
+
+    if filename:
+        normalized_bibcodes = []
+        with open(filename, 'r') as bibcode_file:
+            for line in bibcode_file:
+                bibcode = line.strip()
+                if bibcode:
+                    normalized_bibcodes.append(bibcode)
+    elif isinstance(bibcodes, str):
+        normalized_bibcodes = [bibcodes.strip()] if bibcodes.strip() else []
+    else:
+        normalized_bibcodes = []
+        for bibcode in bibcodes:
+            if isinstance(bibcode, str):
+                bibcode = bibcode.strip()
+                if not bibcode:
+                    continue
+            normalized_bibcodes.append(bibcode)
+
+    if not normalized_bibcodes:
+        raise ValueError('At least one bibcode is required')
+
+    submissions = []
+    for start in range(0, len(normalized_bibcodes), batch_size):
+        batch = normalized_bibcodes[start:start + batch_size]
+        result = app.request_resource_extraction(batch)
+        task_id = getattr(result, 'id', '<unknown>')
+        submissions.append((len(batch), task_id))
+        print('Submitted {} Resource Extractor record(s), task ID {}'.format(
+            len(batch), task_id
+        ))
+
+    print('Submitted {} Resource Extractor record(s) total'.format(
+        sum(count for count, unused_task_id in submissions)
+    ))
+    return submissions
+
+
 def rebuild_collection(collection_name, batch_size):
     """
     Will grab all recs from the database and send them to solr
@@ -839,6 +883,12 @@ if __name__ == '__main__':
                         default=False,
                         help='Run the boost pipeline on all records in RecordsDB')
 
+    parser.add_argument('--extract-resources',
+                        dest='extract_resources',
+                        action='store_true',
+                        default=False,
+                        help='Send stored Fulltext records to the Resource Extractor')
+
 
     args = parser.parse_args()
 
@@ -946,6 +996,19 @@ if __name__ == '__main__':
                             keywords_dictionary = {"bibcode": bibcode, "mode": "auto", "operation_step" : operation_step}
 
         app.request_classify(**keywords_dictionary)
+
+    elif args.extract_resources:
+        try:
+            extract_resources(
+                app,
+                bibcodes=args.bibcodes,
+                filename=args.filename,
+                batch_size=args.batch_size,
+            )
+        except (IOError, OSError, RuntimeError, ValueError) as error:
+            logger.error('Resource Extractor submission failed: %s', error)
+            print('Resource Extractor submission failed: {}'.format(error))
+            sys.exit(1)
 
     elif args.boost:
         print('Running Boost Pipeline')

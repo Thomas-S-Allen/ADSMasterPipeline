@@ -4,7 +4,7 @@ import os
 from itertools import chain, islice
 from . import exceptions
 from adsmp.models import ChangeLog, IdentifierMapping, MetricsBase, MetricsModel, Records, SitemapInfo
-from adsmsg import OrcidClaims, DenormalizedRecord, FulltextUpdate, MetricsRecord, NonBibRecord, NonBibRecordList, MetricsRecordList, AugmentAffiliationResponseRecord, AugmentAffiliationRequestRecord, ClassifyRequestRecord, ClassifyRequestRecordList, ClassifyResponseRecord, ClassifyResponseRecordList, BoostRequestRecord, BoostRequestRecordList, BoostResponseRecord, BoostResponseRecordList,Status as AdsMsgStatus
+from adsmsg import OrcidClaims, DenormalizedRecord, FulltextUpdate, MetricsRecord, NonBibRecord, NonBibRecordList, MetricsRecordList, AugmentAffiliationResponseRecord, AugmentAffiliationRequestRecord, ClassifyRequestRecord, ClassifyRequestRecordList, ClassifyResponseRecord, ClassifyResponseRecordList, BoostRequestRecord, BoostRequestRecordList, BoostResponseRecord, BoostResponseRecordList, ResourceExtractorRequestList, Status as AdsMsgStatus
 from adsmsg.msg import Msg
 from adsputils import ADSCelery, create_engine, sessionmaker, scoped_session, contextmanager
 from sqlalchemy.orm import load_only as _load_only
@@ -23,7 +23,9 @@ import sys
 from sqlalchemy.dialects.postgresql import insert
 import csv
 from datetime import timedelta
+from datetime import timezone
 from SciXPipelineUtils import scix_id
+from kombu import Connection
 
 class ADSMasterPipelineCelery(ADSCelery):
 
@@ -912,6 +914,158 @@ class ADSMasterPipelineCelery(ADSCelery):
 
         self.logger.warning('No valid records to send for boost request')
         return 0
+
+    def _prepare_resource_extractor_entry(self, record):
+        """Validate and map one decoded Master record for Resource Extractor."""
+        scix_id = record.get('scix_id') or ''
+        bibcode = record.get('bibcode') or ''
+        identifier = scix_id or bibcode or '<missing>'
+
+        if not isinstance(scix_id, basestring) or not isinstance(bibcode, basestring):
+            raise ValueError(
+                'Resource Extractor validation failed for {}: invalid_identity'.format(identifier)
+            )
+        if not scix_id.strip() and not bibcode.strip():
+            raise ValueError(
+                'Resource Extractor validation failed for <missing>: missing_identity'
+            )
+
+        fulltext = record.get('fulltext')
+        if not isinstance(fulltext, dict):
+            raise ValueError(
+                'Resource Extractor validation failed for {}: invalid_fulltext'.format(identifier)
+            )
+
+        def optional_text(key):
+            value = fulltext.get(key)
+            if value is None:
+                return ''
+            if not isinstance(value, basestring):
+                raise ValueError(
+                    'Resource Extractor validation failed for {}: invalid_{}'.format(
+                        identifier, key
+                    )
+                )
+            return value
+
+        if 'acknowledgements' in fulltext:
+            acknowledgments = optional_text('acknowledgements')
+        else:
+            acknowledgments = optional_text('acknowledgments')
+
+        aas_data_links = fulltext.get('aas_data_links')
+        if aas_data_links is None:
+            aas_data_links = []
+        if not isinstance(aas_data_links, list) or not all(
+            isinstance(value, basestring) for value in aas_data_links
+        ):
+            raise ValueError(
+                'Resource Extractor validation failed for {}: invalid_aas_data_links'.format(
+                    identifier
+                )
+            )
+
+        fulltext_updated = record.get('fulltext_updated')
+        if fulltext_updated is None:
+            raise ValueError(
+                'Resource Extractor validation failed for {}: missing_source_version'.format(
+                    identifier
+                )
+            )
+        try:
+            source_timestamp = fulltext_updated.astimezone(timezone.utc)
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError(
+                'Resource Extractor validation failed for {}: invalid_source_version'.format(
+                    identifier
+                )
+            )
+
+        return {
+            'scix_id': scix_id,
+            'bibcode': bibcode,
+            'body': optional_text('body'),
+            'das': optional_text('das'),
+            'acknowledgments': acknowledgments,
+            'aas_data_links': aas_data_links,
+            'source_version': 'fulltext_updated:' + source_timestamp.isoformat().replace('+00:00', 'Z'),
+        }
+
+    def generate_resource_extractor_request_message(self, bibcodes):
+        """Build one validated Resource Extractor request list in input order."""
+        if isinstance(bibcodes, basestring):
+            bibcodes = [bibcodes]
+        if not isinstance(bibcodes, (list, tuple)) or not bibcodes:
+            raise ValueError('Resource Extractor requires one or more bibcodes')
+        if any(
+            not isinstance(bibcode, basestring) or not bibcode.strip()
+            for bibcode in bibcodes
+        ):
+            raise ValueError('Resource Extractor bibcodes must be nonempty strings')
+
+        fields = ['scix_id', 'bibcode', 'fulltext', 'fulltext_updated']
+        with self.session_scope() as session:
+            query = session.query(Records).filter(Records.bibcode.in_(bibcodes))
+            query = query.options(_load_only(*fields))
+            records = {record.bibcode: record for record in query.all()}
+
+            prepared = []
+            for bibcode in bibcodes:
+                record = records.get(bibcode)
+                if record is None:
+                    raise ValueError(
+                        'Resource Extractor validation failed for {}: missing_record'.format(
+                            bibcode
+                        )
+                    )
+                try:
+                    decoded_record = record.toJSON(load_only=fields)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        'Resource Extractor validation failed for {}: malformed_fulltext'.format(
+                            bibcode
+                        )
+                    )
+                prepared.append(self._prepare_resource_extractor_entry(decoded_record))
+
+        message = ResourceExtractorRequestList()
+        for data in prepared:
+            entry = message.resource_requests.add()
+            entry.scix_id = data['scix_id']
+            entry.bibcode = data['bibcode']
+            entry.body = data['body']
+            entry.das = data['das']
+            entry.acknowledgments = data['acknowledgments']
+            entry.aas_data_links.extend(data['aas_data_links'])
+            entry.source_version = data['source_version']
+            entry.status = AdsMsgStatus.updated
+        message.status = AdsMsgStatus.updated
+        return message
+
+    def request_resource_extraction(self, bibcodes):
+        """Build and publish one Resource Extractor request batch."""
+        broker_url = self._config.get('RESOURCE_EXTRACTOR_BROKER_URL')
+        task_name = self._config.get('RESOURCE_EXTRACTOR_TASK_NAME')
+        queue = self._config.get('RESOURCE_EXTRACTOR_QUEUE')
+        if not broker_url or not task_name or not queue:
+            raise RuntimeError('Resource Extractor broker, task name, and queue are required')
+
+        message = self.generate_resource_extractor_request_message(bibcodes)
+        with Connection(broker_url) as connection:
+            result = self.send_task(
+                task_name,
+                args=(message,),
+                serializer='adsmsg',
+                queue=queue,
+                routing_key=queue,
+                connection=connection,
+            )
+        self.logger.info(
+            'Submitted %d Resource Extractor record(s), task_id=%s',
+            len(message.resource_requests),
+            getattr(result, 'id', '<unknown>'),
+        )
+        return result
 
     def generate_links_for_resolver(self, record):
         """use nonbib or bib elements of database record and return links for resolver and checksum"""

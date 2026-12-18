@@ -8,12 +8,14 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import adsputils
 import mock
 import testing.postgresql
+from adsmsg import ResourceExtractorRequestList, Status as AdsMsgStatus
 from adsputils import get_date
+from kombu import serialization
 from mock import patch
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -574,6 +576,180 @@ class TestAdsOrcidCelery(unittest.TestCase):
         self.assertEqual(sent, 1)
         message = forward.call_args[0][0]
         self.assertEqual(message.boost_requests[0].bibcode, "abc")
+
+    def test_generate_resource_extractor_request_message(self):
+        timestamp = datetime(2026, 12, 17, 1, 2, 3, tzinfo=timezone.utc)
+        with self.app.session_scope() as session:
+            session.add(Records(
+                bibcode="first",
+                scix_id="scix:first",
+                fulltext=json.dumps({
+                    "body": "Body text",
+                    "das": "Data availability",
+                    "acknowledgements": "Thanks",
+                    "acknowledgments": "Compatibility fallback",
+                    "aas_data_links": ["https://doi.org/10.1234/example"],
+                    "dataset": "ignored",
+                }),
+                fulltext_updated=timestamp,
+            ))
+            session.add(Records(
+                bibcode="second",
+                fulltext=json.dumps({
+                    "body": None,
+                    "das": None,
+                    "acknowledgements": None,
+                    "aas_data_links": None,
+                }),
+                fulltext_updated=timestamp,
+            ))
+
+        message = self.app.generate_resource_extractor_request_message(
+            ["second", "first", "second"]
+        )
+
+        self.assertIsInstance(message, ResourceExtractorRequestList)
+        self.assertEqual(message.status, AdsMsgStatus.updated)
+        self.assertEqual(
+            [entry.bibcode for entry in message.resource_requests],
+            ["second", "first", "second"],
+        )
+        first = message.resource_requests[1]
+        self.assertEqual(first.scix_id, "scix:first")
+        self.assertEqual(first.body, "Body text")
+        self.assertEqual(first.das, "Data availability")
+        self.assertEqual(first.acknowledgments, "Thanks")
+        self.assertEqual(
+            list(first.aas_data_links), ["https://doi.org/10.1234/example"]
+        )
+        self.assertEqual(
+            first.source_version, "fulltext_updated:2026-12-17T01:02:03Z"
+        )
+        self.assertEqual(first.status, AdsMsgStatus.updated)
+
+        second = message.resource_requests[0]
+        self.assertEqual(second.scix_id, "")
+        self.assertEqual(second.body, "")
+        self.assertEqual(second.das, "")
+        self.assertEqual(second.acknowledgments, "")
+        self.assertEqual(list(second.aas_data_links), [])
+
+        content_type, encoding, payload = serialization.dumps(
+            (message,), serializer="adsmsg"
+        )
+        recovered = serialization.loads(payload, content_type, encoding)[0]
+        self.assertIsInstance(recovered, ResourceExtractorRequestList)
+        self.assertEqual(recovered.serialize(), message.serialize())
+
+    def test_prepare_resource_extractor_entry_accepts_either_identity(self):
+        base_record = {
+            "fulltext": {},
+            "fulltext_updated": datetime(2026, 12, 17, tzinfo=timezone.utc),
+        }
+        scix_only = dict(base_record, scix_id="scix:only", bibcode=None)
+        bibcode_only = dict(base_record, scix_id=None, bibcode="bibcode-only")
+
+        self.assertEqual(
+            self.app._prepare_resource_extractor_entry(scix_only)["scix_id"],
+            "scix:only",
+        )
+        self.assertEqual(
+            self.app._prepare_resource_extractor_entry(bibcode_only)["bibcode"],
+            "bibcode-only",
+        )
+
+    def test_resource_extractor_validation_rejects_invalid_records(self):
+        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        invalid_records = [
+            {"bibcode": "missing-fulltext", "fulltext_updated": timestamp},
+            {"bibcode": "missing-version", "fulltext": {}},
+            {"bibcode": "invalid-body", "fulltext": {"body": []}, "fulltext_updated": timestamp},
+            {"bibcode": "invalid-links", "fulltext": {"aas_data_links": [1]}, "fulltext_updated": timestamp},
+            {"scix_id": "", "bibcode": "", "fulltext": {}, "fulltext_updated": timestamp},
+        ]
+        for record in invalid_records:
+            with self.assertRaises(ValueError):
+                self.app._prepare_resource_extractor_entry(record)
+
+    def test_resource_extractor_invalid_batch_is_not_published(self):
+        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        with self.app.session_scope() as session:
+            session.add(Records(
+                bibcode="valid",
+                fulltext=json.dumps({"body": "body"}),
+                fulltext_updated=timestamp,
+            ))
+            session.add(Records(
+                bibcode="invalid",
+                fulltext=json.dumps({"body": []}),
+                fulltext_updated=timestamp,
+            ))
+
+        self.app._config.update({
+            "RESOURCE_EXTRACTOR_BROKER_URL": "pyamqp://guest:guest@localhost/re",
+            "RESOURCE_EXTRACTOR_TASK_NAME": "resourceextractor.tasks.task_extract_resources",
+            "RESOURCE_EXTRACTOR_QUEUE": "extract-resources",
+        })
+        with mock.patch.object(self.app, "send_task") as send_task, mock.patch(
+            "adsmp.app.Connection"
+        ) as connection:
+            with self.assertRaises(ValueError):
+                self.app.request_resource_extraction(["valid", "invalid"])
+        send_task.assert_not_called()
+        connection.assert_not_called()
+
+    def test_resource_extractor_rejects_missing_or_malformed_stored_records(self):
+        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        with self.app.session_scope() as session:
+            session.add(Records(
+                bibcode="malformed",
+                fulltext="{",
+                fulltext_updated=timestamp,
+            ))
+
+        for bibcode in ("missing", "malformed"):
+            with self.assertRaises(ValueError):
+                self.app.generate_resource_extractor_request_message([bibcode])
+
+    def test_request_resource_extraction_routes_exact_task(self):
+        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        with self.app.session_scope() as session:
+            session.add(Records(
+                bibcode="route-test",
+                fulltext=json.dumps({"body": "body"}),
+                fulltext_updated=timestamp,
+            ))
+
+        broker_url = "pyamqp://guest:guest@localhost/re"
+        task_name = "resourceextractor.tasks.task_extract_resources"
+        self.app._config.update({
+            "RESOURCE_EXTRACTOR_BROKER_URL": broker_url,
+            "RESOURCE_EXTRACTOR_TASK_NAME": task_name,
+            "RESOURCE_EXTRACTOR_QUEUE": "extract-resources",
+        })
+        connection_manager = mock.MagicMock()
+        broker_connection = mock.Mock()
+        connection_manager.__enter__.return_value = broker_connection
+        task_result = mock.Mock(id="task-123")
+
+        with mock.patch("adsmp.app.Connection", return_value=connection_manager) as connection, \
+                mock.patch.object(self.app, "send_task", return_value=task_result) as send_task:
+            result = self.app.request_resource_extraction(["route-test"])
+
+        self.assertIs(result, task_result)
+        connection.assert_called_once_with(broker_url)
+        self.assertEqual(send_task.call_count, 1)
+        call_args, call_kwargs = send_task.call_args
+        self.assertEqual(call_args[0], task_name)
+        task_arguments = call_kwargs.pop("args")
+        self.assertEqual(len(task_arguments), 1)
+        self.assertEqual(len(task_arguments[0].resource_requests), 1)
+        self.assertEqual(call_kwargs, {
+            "serializer": "adsmsg",
+            "queue": "extract-resources",
+            "routing_key": "extract-resources",
+            "connection": broker_connection,
+        })
 
     def test_generate_links_for_resolver(self):
         only_nonbib = {

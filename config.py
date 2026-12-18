@@ -22,6 +22,12 @@ FORWARD_MSG_DICT = [ \
     'OUTPUT_TASKNAME': "adsboost.tasks.task_process_boost_request_message" \
     }] 
 
+# Resource Extractor destination. The broker URL must be supplied by the
+# deployment's local configuration; credentials and hosts do not belong here.
+RESOURCE_EXTRACTOR_BROKER_URL = None
+RESOURCE_EXTRACTOR_TASK_NAME = "resourceextractor.tasks.task_extract_resources"
+RESOURCE_EXTRACTOR_QUEUE = "extract-resources"
+
 TESTING_MODE = True
 
 # db connection to the db instance where we should send data; if not present

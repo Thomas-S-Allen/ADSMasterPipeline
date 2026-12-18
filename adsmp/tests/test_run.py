@@ -1,6 +1,6 @@
 
 import unittest
-from mock import patch, Mock
+from mock import call, patch, Mock
 import os
 import sys
 import io
@@ -8,9 +8,58 @@ import testing.postgresql
 
 from adsmp import app, tasks
 from adsmp.models import Base, Records, SitemapInfo
-from run import reindex_failed_bibcodes, manage_sitemap, update_sitemap_files, update_sitemaps_auto, cleanup_invalid_sitemaps
+from run import cleanup_invalid_sitemaps, extract_resources, manage_sitemap, reindex_failed_bibcodes, update_sitemap_files, update_sitemaps_auto
 from datetime import datetime, timedelta, timezone
 from adsputils import get_date
+
+
+class TestResourceExtractorCommand(unittest.TestCase):
+
+    def test_extract_resources_preserves_order_and_batch_boundaries(self):
+        test_app = Mock()
+        test_app.request_resource_extraction.side_effect = [
+            Mock(id='task-1'), Mock(id='task-2')
+        ]
+
+        held_stdout, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            submissions = extract_resources(
+                test_app,
+                bibcodes=['first', 'second', 'first'],
+                batch_size=2,
+            )
+            output = sys.stdout.getvalue()
+        finally:
+            sys.stdout = held_stdout
+
+        self.assertEqual(submissions, [(2, 'task-1'), (1, 'task-2')])
+        self.assertEqual(
+            test_app.request_resource_extraction.call_args_list,
+            [call(['first', 'second']), call(['first'])],
+        )
+        self.assertIn('Submitted 3 Resource Extractor record(s) total', output)
+
+    def test_extract_resources_reads_nonblank_file_lines(self):
+        test_app = Mock()
+        test_app.request_resource_extraction.return_value = Mock(id='task-file')
+        input_file = io.StringIO('first\n\nsecond\n')
+
+        with patch('builtins.open', return_value=input_file):
+            extract_resources(test_app, filename='bibcodes.txt', batch_size=10)
+
+        test_app.request_resource_extraction.assert_called_once_with(['first', 'second'])
+
+    def test_extract_resources_rejects_invalid_arguments(self):
+        test_app = Mock()
+        invalid_arguments = [
+            {},
+            {'bibcodes': ['first'], 'filename': 'bibcodes.txt'},
+            {'bibcodes': ['first'], 'batch_size': 0},
+        ]
+        for arguments in invalid_arguments:
+            with self.assertRaises(ValueError):
+                extract_resources(test_app, **arguments)
+        test_app.request_resource_extraction.assert_not_called()
 
 class TestFixDbDuplicates(unittest.TestCase):
 
