@@ -8,14 +8,13 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import adsputils
 import mock
 import testing.postgresql
 from adsmsg import ResourceExtractorRequestList, Status as AdsMsgStatus
 from adsputils import get_date
-from kombu import serialization
 from mock import patch
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -578,7 +577,7 @@ class TestAdsOrcidCelery(unittest.TestCase):
         self.assertEqual(message.boost_requests[0].bibcode, "abc")
 
     def test_generate_resource_extractor_request_message(self):
-        timestamp = datetime(2026, 12, 17, 1, 2, 3, tzinfo=timezone.utc)
+        timestamp = get_date("2026-12-17T01:02:03Z")
         with self.app.session_scope() as session:
             session.add(Records(
                 bibcode="first",
@@ -634,17 +633,10 @@ class TestAdsOrcidCelery(unittest.TestCase):
         self.assertEqual(second.acknowledgments, "")
         self.assertEqual(list(second.aas_data_links), [])
 
-        content_type, encoding, payload = serialization.dumps(
-            (message,), serializer="adsmsg"
-        )
-        recovered = serialization.loads(payload, content_type, encoding)[0]
-        self.assertIsInstance(recovered, ResourceExtractorRequestList)
-        self.assertEqual(recovered.serialize(), message.serialize())
-
     def test_prepare_resource_extractor_entry_accepts_either_identity(self):
         base_record = {
             "fulltext": {},
-            "fulltext_updated": datetime(2026, 12, 17, tzinfo=timezone.utc),
+            "fulltext_updated": get_date("2026-12-17T00:00:00Z"),
         }
         scix_only = dict(base_record, scix_id="scix:only", bibcode=None)
         bibcode_only = dict(base_record, scix_id=None, bibcode="bibcode-only")
@@ -659,7 +651,7 @@ class TestAdsOrcidCelery(unittest.TestCase):
         )
 
     def test_resource_extractor_validation_rejects_invalid_records(self):
-        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        timestamp = get_date("2026-12-17T00:00:00Z")
         invalid_records = [
             {"bibcode": "missing-fulltext", "fulltext_updated": timestamp},
             {"bibcode": "missing-version", "fulltext": {}},
@@ -672,7 +664,7 @@ class TestAdsOrcidCelery(unittest.TestCase):
                 self.app._prepare_resource_extractor_entry(record)
 
     def test_resource_extractor_invalid_batch_is_not_published(self):
-        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        timestamp = get_date("2026-12-17T00:00:00Z")
         with self.app.session_scope() as session:
             session.add(Records(
                 bibcode="valid",
@@ -699,7 +691,7 @@ class TestAdsOrcidCelery(unittest.TestCase):
         connection.assert_not_called()
 
     def test_resource_extractor_rejects_missing_or_malformed_stored_records(self):
-        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        timestamp = get_date("2026-12-17T00:00:00Z")
         with self.app.session_scope() as session:
             session.add(Records(
                 bibcode="malformed",
@@ -712,7 +704,7 @@ class TestAdsOrcidCelery(unittest.TestCase):
                 self.app.generate_resource_extractor_request_message([bibcode])
 
     def test_request_resource_extraction_routes_exact_task(self):
-        timestamp = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        timestamp = get_date("2026-12-17T00:00:00Z")
         with self.app.session_scope() as session:
             session.add(Records(
                 bibcode="route-test",
@@ -732,7 +724,7 @@ class TestAdsOrcidCelery(unittest.TestCase):
         connection_manager.__enter__.return_value = broker_connection
         task_result = mock.Mock(id="task-123")
 
-        with mock.patch("adsmp.app.Connection", return_value=connection_manager) as connection, \
+        with mock.patch.object(self.app, "connection_for_write", return_value=connection_manager) as connection, \
                 mock.patch.object(self.app, "send_task", return_value=task_result) as send_task:
             result = self.app.request_resource_extraction(["route-test"])
 

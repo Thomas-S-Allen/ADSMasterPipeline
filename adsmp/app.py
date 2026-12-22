@@ -23,9 +23,7 @@ import sys
 from sqlalchemy.dialects.postgresql import insert
 import csv
 from datetime import timedelta
-from datetime import timezone
 from SciXPipelineUtils import scix_id
-from kombu import Connection
 
 class ADSMasterPipelineCelery(ADSCelery):
 
@@ -973,8 +971,14 @@ class ADSMasterPipelineCelery(ADSCelery):
                 )
             )
         try:
-            source_timestamp = fulltext_updated.astimezone(timezone.utc)
+            source_timestamp = fulltext_updated.isoformat()
         except (AttributeError, TypeError, ValueError):
+            raise ValueError(
+                'Resource Extractor validation failed for {}: invalid_source_version'.format(
+                    identifier
+                )
+            )
+        if not source_timestamp.endswith('+00:00'):
             raise ValueError(
                 'Resource Extractor validation failed for {}: invalid_source_version'.format(
                     identifier
@@ -988,7 +992,7 @@ class ADSMasterPipelineCelery(ADSCelery):
             'das': optional_text('das'),
             'acknowledgments': acknowledgments,
             'aas_data_links': aas_data_links,
-            'source_version': 'fulltext_updated:' + source_timestamp.isoformat().replace('+00:00', 'Z'),
+            'source_version': 'fulltext_updated:' + source_timestamp[:-6] + 'Z',
         }
 
     def generate_resource_extractor_request_message(self, bibcodes):
@@ -1051,7 +1055,7 @@ class ADSMasterPipelineCelery(ADSCelery):
             raise RuntimeError('Resource Extractor broker, task name, and queue are required')
 
         message = self.generate_resource_extractor_request_message(bibcodes)
-        with Connection(broker_url) as connection:
+        with self.connection_for_write(broker_url) as connection:
             result = self.send_task(
                 task_name,
                 args=(message,),
