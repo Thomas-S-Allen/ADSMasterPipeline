@@ -1,4 +1,4 @@
-adsputils==1.5.15
+adsputils==1.5.18
 alembic==0.9.1
 httplib2==0.19.0
 portalocker==1.7.1

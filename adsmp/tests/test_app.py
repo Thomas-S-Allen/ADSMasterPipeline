@@ -682,8 +682,8 @@ class TestAdsOrcidCelery(unittest.TestCase):
             "RESOURCE_EXTRACTOR_TASK_NAME": "resourceextractor.tasks.task_extract_resources",
             "RESOURCE_EXTRACTOR_QUEUE": "extract-resources",
         })
-        with mock.patch.object(self.app, "send_task") as send_task, mock.patch(
-            "adsmp.app.Connection"
+        with mock.patch.object(self.app, "send_task") as send_task, mock.patch.object(
+            self.app, "connection_for_write"
         ) as connection:
             with self.assertRaises(ValueError):
                 self.app.request_resource_extraction(["valid", "invalid"])
